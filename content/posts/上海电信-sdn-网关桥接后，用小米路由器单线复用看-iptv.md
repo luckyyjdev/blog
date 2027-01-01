@@ -127,49 +127,74 @@ chmod +x /data/etc/iptv/udhcpc.script
 
 ### 3. 编写启动脚本并配置开机自启
 
-启动脚本负责建子接口、关 `rp_filter`、强制 IGMPv2、补防火墙规则，以及拉起 `udhcpc` 和 `udpxy`。注意 `udpxy` 加上了 `-a br-lan`，确保只监听局域网，不暴露到公网：
+启动脚本负责建子接口、关 `rp_filter`、强制 IGMPv2、补防火墙规则，以及拉起 `udhcpc` 和 `udpxy`。注意这里做了两处细节处理：
+- `udpxy` 加上了 `-a br-lan`，确保只监听局域网，不暴露到公网；
+- 开机早期防火墙首次执行脚本时，WAN 口（`eth1.4`）可能还没初始化好，所以如果接口暂时不存在，会在后台循环等待最多 60 秒直到 WAN 口就绪再拉起：
 
 ```sh
 cat << 'EOF' > /data/etc/iptv/start.sh
 #!/bin/sh
 IFACE=iptv85
-PARENT=eth1.4
+PARENT=$(uci -q get network.wan.ifname)
+[ -z "$PARENT" ] && PARENT=eth1.4
 
-ip link show "$PARENT" >/dev/null 2>&1 || exit 0
-if ! ip link show "$IFACE" >/dev/null 2>&1; then
-  ip link add link "$PARENT" name "$IFACE" type vlan id 85 2>/dev/null
-fi
-ip link set "$IFACE" up 2>/dev/null
+apply_iptv() {
+  if ! ip link show "$IFACE" >/dev/null 2>&1; then
+    ip link add link "$PARENT" name "$IFACE" type vlan id 85 2>/dev/null
+  fi
+  ip link set "$IFACE" up 2>/dev/null
 
-sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
-sysctl -w net.ipv4.conf.$IFACE.rp_filter=0 >/dev/null 2>&1
-sysctl -w net.ipv4.conf.$IFACE.force_igmp_version=2 >/dev/null 2>&1
+  sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
+  sysctl -w net.ipv4.conf.$IFACE.rp_filter=0 >/dev/null 2>&1
+  sysctl -w net.ipv4.conf.$IFACE.force_igmp_version=2 >/dev/null 2>&1
 
-iptables -C INPUT -i "$IFACE" -p igmp -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "$IFACE" -p igmp -j ACCEPT
-iptables -C INPUT -i "$IFACE" -p udp -d 224.0.0.0/4 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "$IFACE" -p udp -d 224.0.0.0/4 -j ACCEPT
-iptables -C INPUT -i br-lan -p tcp --dport 4022 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i br-lan -p tcp --dport 4022 -j ACCEPT
+  iptables -C INPUT -i "$IFACE" -p igmp -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "$IFACE" -p igmp -j ACCEPT
+  iptables -C INPUT -i "$IFACE" -p udp -d 224.0.0.0/4 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i "$IFACE" -p udp -d 224.0.0.0/4 -j ACCEPT
+  iptables -C INPUT -i br-lan -p tcp --dport 4022 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i br-lan -p tcp --dport 4022 -j ACCEPT
 
-PID=$(cat /var/run/udhcpc-iptv85.pid 2>/dev/null)
-if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
-  /sbin/udhcpc -i "$IFACE" -p /var/run/udhcpc-iptv85.pid -s /data/etc/iptv/udhcpc.script -b -R >/dev/null 2>&1
-fi
+  PID=$(cat /var/run/udhcpc-iptv85.pid 2>/dev/null)
+  if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+    /sbin/udhcpc -i "$IFACE" -p /var/run/udhcpc-iptv85.pid -s /data/etc/iptv/udhcpc.script -b -R >/dev/null 2>&1
+  fi
 
-if ! pidof udpxy >/dev/null 2>&1; then
-  /data/etc/iptv/udpxy -a br-lan -p 4022 -m "$IFACE" -c 10 -B 65536 >/dev/null 2>&1
+  if ! pidof udpxy >/dev/null 2>&1; then
+    /data/etc/iptv/udpxy -a br-lan -p 4022 -m "$IFACE" -c 10 -B 65536 >/dev/null 2>&1
+  fi
+}
+
+if ip link show "$PARENT" >/dev/null 2>&1; then
+  apply_iptv
+else
+  (
+    i=0
+    while [ $i -lt 30 ]; do
+      if ip link show "$PARENT" >/dev/null 2>&1; then
+        apply_iptv
+        exit 0
+      fi
+      sleep 2
+      i=$((i + 1))
+    done
+  ) &
 fi
 exit 0
 EOF
 chmod +x /data/etc/iptv/start.sh
 ```
 
-和之前处理 Quest 3 DNS 转发一样，把脚本挂到 UCI 的 `firewall` include 上，这样路由器重启或防火墙重载时都会自动拉起并补全规则：
+和之前处理 Quest 3 DNS 转发一样，把脚本挂到 UCI 的 `firewall` include 上。**一定要加上 `reload='1'`**，否则路由器重启后 WAN 口就绪触发 `fw3 reload` 时不会重新执行这个脚本；另外顺手在持久化 `crontab` 里加一条每 5 分钟的保活兜底：
 
 ```sh
 uci set firewall.iptv_udpxy=include
 uci set firewall.iptv_udpxy.type='script'
 uci set firewall.iptv_udpxy.path='/data/etc/iptv/start.sh'
 uci set firewall.iptv_udpxy.enabled='1'
+uci set firewall.iptv_udpxy.reload='1'
 uci commit firewall
+
+# 可选：每 5 分钟保活检查，防止异常退出
+grep -q '/data/etc/iptv/start.sh' /etc/crontabs/root 2>/dev/null || echo '*/5 * * * * /data/etc/iptv/start.sh >/dev/null 2>&1' >> /etc/crontabs/root
+/etc/init.d/cron reload 2>/dev/null
 
 /data/etc/iptv/start.sh
 ```
@@ -214,6 +239,8 @@ CCTV-1      http://192.168.28.1:4022/rtp/233.18.204.52:5140
 
 ```sh
 uci delete firewall.iptv_udpxy && uci commit firewall
+sed -i '\|/data/etc/iptv/start.sh|d' /etc/crontabs/root 2>/dev/null
+/etc/init.d/cron reload 2>/dev/null
 killall udpxy 2>/dev/null
 kill $(cat /var/run/udhcpc-iptv85.pid 2>/dev/null) 2>/dev/null
 ip link del iptv85 2>/dev/null
